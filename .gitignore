@@ -1,0 +1,12 @@
+# Local-only configuration: by rule, this must stay local (may change in the future)
+.github/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Editor
+.idea/
+.vscode/
