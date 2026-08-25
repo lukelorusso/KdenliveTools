@@ -9,12 +9,16 @@ import subprocess
 import wave
 
 
-def extract_mono_audio(source_path, out_wav_path, sample_rate=16000):
-    cmd = [
-        "ffmpeg", "-y", "-nostdin", "-i", source_path,
-        "-vn", "-ac", "1", "-ar", str(sample_rate), "-acodec", "pcm_s16le",
-        out_wav_path,
-    ]
+def extract_mono_audio(source_path, out_wav_path, sample_rate=16000, start_s=None, duration_s=None):
+    """Extract (optionally trimmed) mono audio from `source_path` to a wav
+    file. If start_s/duration_s are given, only that range is extracted."""
+    cmd = ["ffmpeg", "-y", "-nostdin"]
+    if start_s is not None:
+        cmd += ["-ss", str(start_s)]
+    cmd += ["-i", source_path]
+    if duration_s is not None:
+        cmd += ["-t", str(duration_s)]
+    cmd += ["-vn", "-ac", "1", "-ar", str(sample_rate), "-acodec", "pcm_s16le", out_wav_path]
     subprocess.run(
         cmd, check=True, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

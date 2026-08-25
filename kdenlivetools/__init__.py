@@ -1,5 +1,5 @@
 """
-kdenlivespeechsplit - implementation package for kdenlive_speech_split.py
+kdenlivetools - implementation package for kdenlive_speech_split.py
 
 Layout (clean-architecture-ish, kept to a handful of modules):
   - dependencies.py   : checks required tools/libs are installed

@@ -11,7 +11,7 @@ Usage:
     python3 kdenlive_speech_split.py /path/to/project.kdenlive
 
 This file is a thin, backward-compatible entry point: it just calls into
-the `kdenlivespeechsplit` package (in this same directory), which contains
+the `kdenlivetools` package (in this same directory), which contains
 the actual implementation split into small, single-purpose modules:
   - dependencies.py    : checks required tools/libraries are installed
   - timecode.py         : frame/timecode conversions
@@ -31,7 +31,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from kdenlivespeechsplit.cli import main  # noqa: E402
+from kdenlivetools.cli import main  # noqa: E402
 
 if __name__ == "__main__":
     main()
