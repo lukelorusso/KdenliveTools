@@ -32,7 +32,9 @@ def build_arg_parser():
         help="Speed up (>1.0, e.g. 1.2) or slow down (<1.0, e.g. 0.8) the "
              "kept segments. Uses the same 'Change Speed' mechanism as "
              "Kdenlive itself, unless --contiguous is also set, in which "
-             "case speed is applied while baking the segments together.",
+             "case speed is applied while baking the segments together. "
+             "0.0 means no speed change (same as omitting this flag/the "
+             "default 1.0).",
     )
     parser.add_argument(
         "--compensate-pitch", action=argparse.BooleanOptionalAction, default=True,
@@ -40,11 +42,29 @@ def build_arg_parser():
              "on, same as Kdenlive's 'Compensate pitch' checkbox). Use "
              "--no-compensate-pitch to let pitch shift naturally instead.",
     )
+    parser.add_argument(
+        "--begin", metavar="HH:MM:SS:FF", default=None,
+        help="Only process (VAD/--speed/--contiguous all included) clips at/after "
+             "this timeline position (inclusive, SMPTE timecode as shown by "
+             "Kdenlive's own playhead, e.g. 00:19:58:08). Clips before it are left "
+             "completely untouched. Default: from the very start.",
+    )
+    parser.add_argument(
+        "--end", metavar="HH:MM:SS:FF", default=None,
+        help="Only process clips at/before this timeline position (inclusive, same "
+             "HH:MM:SS:FF format as --begin). Clips after it are left untouched "
+             "(not re-cut/sped-up) but shifted earlier by however much silence was "
+             "removed within the range. Default: through the end of the timeline.",
+    )
     return parser
 
 
 def main():
     args = build_arg_parser().parse_args()
+    # 0.0 is a sentinel for "no speed change" (same as the 1.0 default/
+    # omitting --speed entirely) - it is NOT a literal 0x playback speed
+    # (which is undefined/would divide by zero in the timewarp math).
+    speed = args.speed if args.speed != 0.0 else 1.0
     tree = run(
         args.project,
         threshold=args.threshold,
@@ -52,8 +72,10 @@ def main():
         min_silence_ms=args.min_silence_ms,
         pad_ms=args.pad_ms,
         contiguous=args.contiguous,
-        speed=args.speed,
+        speed=speed,
         compensate_pitch=args.compensate_pitch,
+        begin=args.begin,
+        end=args.end,
     )
     save_interactively(tree, args.project)
 

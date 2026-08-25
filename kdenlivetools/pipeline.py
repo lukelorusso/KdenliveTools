@@ -33,11 +33,14 @@ import numpy as np
 
 from .audio import extract_mono_audio, read_wave_mono16
 from .dependencies import check_dependencies
-from .kdenlive_project import get_project_fps, measure_playlist_frames, patch_durations, register_new_bin_clip
+from .kdenlive_project import apply_duration_patch, get_project_fps, measure_playlist_frames, register_new_bin_clip
 from .render import concat_segments, extract_segment, probe_frame_count
 from .speed import apply_speed_to_refs
-from .timecode import make_time_converters
-from .timeline import ClipRef, FinalEntry, flatten_tracks, map_segments_to_refs, write_track_entries
+from .timecode import describe_range, make_time_converters, parse_range
+from .timeline import (
+    ClipRef, FinalEntry, flatten_tracks, map_segments_to_refs, refs_from_entries, split_playlist_by_range,
+    validate_matched_refs, write_track_entries, write_track_entries_ranged,
+)
 from .vad import OnnxSileroVAD, get_speech_timestamps
 
 
@@ -108,8 +111,12 @@ def _bake_contiguous(project_path, video_final, audio_final, resource_by_video_c
         start_time = time.time()
         for i, v in enumerate(video_final):
             resource = resource_by_video_chain[v.chain_id]
-            start_s = v.in_frames / fps
-            end_s = (v.out_frames + 1) / fps
+            # v.in_frames/out_frames are in the clip's own (possibly
+            # timewarp-sped) frame domain; multiply by v.speed to get the
+            # REAL seconds window to read from the raw source file (see
+            # timeline.py's ClipRef/FinalEntry.speed).
+            start_s = v.in_frames * v.speed / fps
+            end_s = (v.out_frames + 1) * v.speed / fps
             seg_path = os.path.join(tmpdir, f"seg{i}.mp4")
             extract_segment(resource, float(start_s), float(end_s), seg_path, speed, compensate_pitch)
             segment_paths.append(seg_path)
@@ -140,10 +147,18 @@ def _bake_contiguous(project_path, video_final, audio_final, resource_by_video_c
 
 
 def run(project_path, threshold=0.5, min_speech_ms=400, min_silence_ms=700, pad_ms=200,
-        contiguous=False, speed=1.0, compensate_pitch=True):
-    """Run the full split pipeline. Returns the ElementTree ready to be saved,
-    or exits the process (sys.exit) on unrecoverable errors, matching the
-    original script's behaviour."""
+        contiguous=False, speed=1.0, compensate_pitch=True, begin=None, end=None):
+    """Run the full split pipeline. `begin`/`end` are optional SMPTE-style
+    "HH:MM:SS:FF" strings (as shown by Kdenlive's own timeline/playhead):
+    if either is given, only clips inside that (inclusive) range are
+    processed at all - by VAD, --speed and --contiguous alike - while
+    clips outside it are left completely untouched, at their original
+    position; clips after `end` simply end up shifted earlier by however
+    much silence/blank space was removed from within the range (see
+    timeline.py's split_playlist_by_range()/write_track_entries_ranged()).
+    Returns the ElementTree ready to be saved, or exits the process
+    (sys.exit) on unrecoverable errors, matching the original script's
+    behaviour."""
 
     # Step 1: make sure ffmpeg/ffprobe/numpy/onnxruntime/silero-vad are all
     # present, and grab the model file bundled inside the silero-vad package.
@@ -182,18 +197,80 @@ def run(project_path, threshold=0.5, min_speech_ms=400, min_silence_ms=700, pad_
     # kdenlive:duration values.
     tc_to_frames, frames_to_tc = make_time_converters(fps)
     old_total_frames = measure_playlist_frames(flat.video_playlists[0], tc_to_frames)
-    old_out_tc = frames_to_tc(old_total_frames - 1)
-    old_duration_tc = frames_to_tc(old_total_frames)
+
+    # --begin/--end: restrict EVERYTHING below (VAD, --speed, --contiguous,
+    # write-back) to just the clips overlapping [begin_frame, end_frame]
+    # (inclusive); clips outside are left byte-for-byte untouched. See
+    # split_playlist_by_range()/write_track_entries_ranged() in timeline.py.
+    ranged = begin is not None or end is not None
+    video_before_map, video_after_map = {}, {}
+    audio_before_map, audio_after_map = {}, {}
+    video_refs, audio_refs = flat.video_refs, flat.audio_refs
+
+    if ranged:
+        try:
+            begin_frame, end_frame = parse_range(begin, end, fps)
+        except ValueError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            sys.exit(1)
+
+        # Each playlist is split (per split_playlist_by_range()) using its
+        # own REAL, pre-edit position (blanks included) - the same frame
+        # of reference --begin/--end timecodes refer to. This can SPLIT a
+        # single <entry> at a range boundary (e.g. one long, never-cut
+        # recording spanning most/all of the timeline): the outside
+        # portion(s) go straight to before/after untouched, and only the
+        # inside portion is built into a fresh ref below, via
+        # refs_from_entries() - NOT by filtering flat.video_refs/audio_refs
+        # (those only have ONE ref per ORIGINAL, unsplit <entry>).
+        video_in_range_pairs, audio_in_range_pairs = [], []
+        for playlist in flat.video_playlists:
+            before, in_range, after = split_playlist_by_range(playlist, begin_frame, end_frame, tc_to_frames,
+                                                                frames_to_tc)
+            video_before_map[id(playlist)] = before
+            video_after_map[id(playlist)] = after
+            video_in_range_pairs.extend((e, playlist) for e in in_range)
+        for playlist in flat.audio_playlists:
+            before, in_range, after = split_playlist_by_range(playlist, begin_frame, end_frame, tc_to_frames,
+                                                                frames_to_tc)
+            audio_before_map[id(playlist)] = before
+            audio_after_map[id(playlist)] = after
+            audio_in_range_pairs.extend((e, playlist) for e in in_range)
+
+        video_refs = refs_from_entries(root, video_in_range_pairs, fps)
+        audio_refs = refs_from_entries(root, audio_in_range_pairs, fps)
+
+        begin_desc, end_desc = describe_range(begin_frame, end_frame, fps)
+        print(f"Ranged mode: only processing clips overlapping [{begin_desc} .. {end_desc}] "
+              f"({len(video_refs)} of {len(flat.video_refs)} original clip(s)).")
+
+        if not video_refs:
+            print("No clips found within the given --begin/--end range - nothing to do.")
+            write_track_entries_ranged(flat.video_playlists, video_before_map, video_after_map, [], fps)
+            write_track_entries_ranged(flat.audio_playlists, audio_before_map, audio_after_map, [], fps)
+            apply_duration_patch(root, flat.video_playlists[0], tc_to_frames, frames_to_tc, old_total_frames)
+            return tree
+
+        try:
+            validate_matched_refs(video_refs, audio_refs)
+        except RuntimeError as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            sys.exit(1)
 
     # Step 2-3: extract audio for every clip, concatenate, run VAD once
     # over the whole flattened timeline.
     print("Extracting audio track(s)...")
     audio_chunks = []
     with tempfile.TemporaryDirectory() as tmpdir:
-        for i, ref in enumerate(flat.audio_refs):
+        for i, ref in enumerate(audio_refs):
             wav_path = os.path.join(tmpdir, f"audio{i}.wav")
-            start_s = ref.in_frames / fps
-            duration_s = (ref.out_frames - ref.in_frames + 1) / fps
+            # ref.in_frames/out_frames are in the clip's own (possibly
+            # timewarp-sped) frame domain; multiply by ref.speed to read
+            # the REAL seconds window from the raw source file, so VAD
+            # analyzes the correct audio for already speed-changed clips
+            # (see timeline.py's ClipRef.speed / map_segments_to_refs).
+            start_s = ref.in_frames * ref.speed / fps
+            duration_s = (ref.out_frames - ref.in_frames + 1) * ref.speed / fps
             extract_mono_audio(ref.resource, wav_path, start_s=float(start_s), duration_s=float(duration_s))
             audio_chunks.append(read_wave_mono16(wav_path))
     audio = np.concatenate(audio_chunks) if len(audio_chunks) > 1 else audio_chunks[0]
@@ -220,10 +297,11 @@ def run(project_path, threshold=0.5, min_speech_ms=400, min_silence_ms=700, pad_
           f"{total_speech:.1f}s of {total_audio:.1f}s ({100*total_speech/total_audio:.1f}%).")
 
     # Step 4: map speech segments back to real cuts.
-    video_final, audio_final = map_segments_to_refs(flat.video_refs, flat.audio_refs, segments, fps)
+    video_final, audio_final = map_segments_to_refs(video_refs, audio_refs, segments, fps)
     if not video_final:
         print("ERROR: no valid speech segments computed - aborting without modifying anything.", file=sys.stderr)
         sys.exit(1)
+
 
     new_chains = []
     resource_by_video_chain = {r.chain_id: r.resource for r in flat.video_refs}
@@ -235,10 +313,21 @@ def run(project_path, threshold=0.5, min_speech_ms=400, min_silence_ms=700, pad_
         print("Baking kept segments into one continuous clip (this re-encodes video)...")
         video_final, audio_final, new_chains, baked_path = _bake_contiguous(
             project_path, video_final, audio_final, resource_by_video_chain, speed, compensate_pitch, fps,
-            flat.video_refs[0].source_playlist, flat.audio_refs[0].source_playlist,
+            video_refs[0].source_playlist, audio_refs[0].source_playlist,
         )
         print(f"Baked media: {baked_path}")
     elif speed != 1.0:
+        if any(fe.speed != 1.0 for fe in video_final + audio_final):
+            print(
+                "ERROR: one or more kept clips already have a non-default "
+                "playback speed (a pre-existing 'timewarp'/'Change Speed' "
+                "producer), and composing that with a NEW --speed value "
+                "isn't supported yet - re-run without --speed, or use "
+                "--contiguous (which re-encodes and composes speeds "
+                "correctly).",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         print(f"Applying {speed}x speed ({'with' if compensate_pitch else 'without'} pitch compensation)...")
         video_refs_for_speed = [
             ClipRef(fe.chain_id, resource_by_video_chain[fe.chain_id], fe.in_frames, fe.out_frames,
@@ -264,8 +353,12 @@ def run(project_path, threshold=0.5, min_speech_ms=400, min_silence_ms=700, pad_
     # Step 6: write the cut (+ speed/baked) result back onto each clip's
     # ORIGINAL track, patch durations, and insert any new producer/chain
     # elements.
-    write_track_entries(flat.video_playlists, video_final, fps)
-    write_track_entries(flat.audio_playlists, audio_final, fps)
+    if ranged:
+        write_track_entries_ranged(flat.video_playlists, video_before_map, video_after_map, video_final, fps)
+        write_track_entries_ranged(flat.audio_playlists, audio_before_map, audio_after_map, audio_final, fps)
+    else:
+        write_track_entries(flat.video_playlists, video_final, fps)
+        write_track_entries(flat.audio_playlists, audio_final, fps)
 
     insert_at = next((i for i, el in enumerate(root) if el.tag == "playlist"), len(list(root)))
     for chain in new_chains:
@@ -273,13 +366,11 @@ def run(project_path, threshold=0.5, min_speech_ms=400, min_silence_ms=700, pad_
         insert_at += 1
         register_new_bin_clip(root, chain)
 
-    new_total_frames = sum(fe.out_frames - fe.in_frames + 1 for fe in video_final)
-    new_out_tc = frames_to_tc(new_total_frames - 1)
-    new_duration_tc = frames_to_tc(new_total_frames)
-
-    changed = patch_durations(root, old_out_tc, old_duration_tc, new_out_tc, new_duration_tc)
-    print(f"Updated {changed} duration/out reference(s) "
-          f"({old_duration_tc} -> {new_duration_tc}).")
+    # Re-measure the primary track directly from the (now rebuilt) XML:
+    # correct for both modes, since in ranged mode the new total also
+    # includes untouched leading/trailing before/after content, not just
+    # the sum of kept entries.
+    apply_duration_patch(root, flat.video_playlists[0], tc_to_frames, frames_to_tc, old_total_frames)
 
     return tree
 

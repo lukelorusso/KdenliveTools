@@ -60,6 +60,27 @@ def patch_durations(root, old_out_tc, old_duration_tc, new_out_tc, new_duration_
     return changed
 
 
+def apply_duration_patch(root, primary_playlist, tc_to_frames, frames_to_tc, old_total_frames):
+    """Shared "measure new length -> patch_durations() -> print a summary"
+    tail end, used identically by kdenlive_speech_split.py and
+    kdenlive_concat.py (both full and ranged modes): `old_total_frames`
+    must have been measured (via measure_playlist_frames on the same
+    `primary_playlist`) BEFORE this call's caller mutated the project;
+    the NEW length is re-measured here directly from the (by-now
+    rewritten) XML, which works uniformly whether the whole project was
+    rewritten or only a --begin/--end range within it. Returns the new
+    total frame count, in case a caller needs it."""
+    new_total_frames = measure_playlist_frames(primary_playlist, tc_to_frames)
+    old_out_tc = frames_to_tc(old_total_frames - 1)
+    old_duration_tc = frames_to_tc(old_total_frames)
+    new_out_tc = frames_to_tc(new_total_frames - 1)
+    new_duration_tc = frames_to_tc(new_total_frames)
+    changed = patch_durations(root, old_out_tc, old_duration_tc, new_out_tc, new_duration_tc)
+    print(f"Updated {changed} duration/out reference(s) "
+          f"({old_duration_tc} -> {new_duration_tc}).")
+    return new_total_frames
+
+
 def _next_kdenlive_id(root):
     """Smallest unused positive integer for a new 'kdenlive:id' property
     (Kdenlive's internal per-bin-clip numeric id)."""
