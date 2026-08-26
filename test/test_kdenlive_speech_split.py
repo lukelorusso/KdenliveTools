@@ -21,8 +21,8 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from helpers import (
-    ENTRY_SCRIPT, TEST_VIDEO, TEST_VIDEO_DURATION_S, TEST_VIDEO_FPS,
-    build_multi_track_project, build_single_clip_project,
+    ENTRY_SCRIPT, TEST_VIDEO, build_multi_track_project, build_single_clip_project,
+    test_video_fps, test_video_frames,
 )
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -38,6 +38,13 @@ def setUpModule():
         raise unittest.SkipTest(f"test video not found: {TEST_VIDEO}")
     if check_dependencies() is None:
         raise unittest.SkipTest("missing runtime dependencies (ffmpeg/numpy/onnxruntime/silero-vad)")
+    global TEST_VIDEO_FPS, TEST_VIDEO_FRAMES
+    TEST_VIDEO_FPS = test_video_fps()
+    TEST_VIDEO_FRAMES = test_video_frames()
+
+
+TEST_VIDEO_FPS = None  # populated by setUpModule() (only if the real video/deps are present)
+TEST_VIDEO_FRAMES = None
 
 
 class ProjectFileTestCase(unittest.TestCase):
@@ -51,7 +58,7 @@ class ProjectFileTestCase(unittest.TestCase):
     def setUpClass(cls):
         cls.tmpdir = tempfile.mkdtemp(prefix="kdt_test_")
         cls.project_path = os.path.join(cls.tmpdir, "project.kdenlive")
-        build_single_clip_project(cls.project_path)
+        build_single_clip_project(cls.project_path, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS, frames=TEST_VIDEO_FRAMES)
 
     @classmethod
     def tearDownClass(cls):
@@ -169,7 +176,7 @@ class TestThresholdParameter(ProjectFileTestCase):
                 )
                 # Every VAD probability is >= 0, so threshold <= 0 must
                 # classify 100% of the audio as speech -> nothing is cut.
-                self.assertAlmostEqual(total_frames, round(TEST_VIDEO_DURATION_S * TEST_VIDEO_FPS), delta=2)
+                self.assertAlmostEqual(total_frames, TEST_VIDEO_FRAMES, delta=2)
 
     def test_typical_positive_thresholds_do_not_crash(self):
         for threshold in (0.1, 0.3, 0.5, 0.7, 0.9):
@@ -378,14 +385,14 @@ class TestRangedSpeechSplit(TmpProjectTestCase):
     def test_no_bounds_runs_the_full_unranged_pipeline(self):
         # begin=None, end=None must behave exactly like the (pre-existing,
         # already-tested) unranged code path - no ranged-mode branch taken.
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         tree = pipeline_run(self.project_path, **self.KEEP_ALL)
         # Every original clip is kept (100% speech), just concatenated
         # back-to-back with all blanks removed.
         self.assertEqual(self._total_frames(tree.getroot()), 100 + 100 + 50)
 
     def test_begin_only_leaves_earlier_clips_untouched(self):
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         tree = pipeline_run(self.project_path, begin=self._tc(160), **self.KEEP_ALL)
         result = self._entries_and_blanks(tree.getroot())
         # before: unchanged blank(50) + clip A + the pre-160 remainder
@@ -401,7 +408,7 @@ class TestRangedSpeechSplit(TmpProjectTestCase):
         self.assertEqual(self._total_frames(tree.getroot()), 160 + 150)
 
     def test_end_only_leaves_later_clips_untouched(self):
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         tree = pipeline_run(self.project_path, end=self._tc(290), **self.KEEP_ALL)
         result = self._entries_and_blanks(tree.getroot())
         # Nothing is "before" (begin defaults to the very start), so clip
@@ -414,7 +421,7 @@ class TestRangedSpeechSplit(TmpProjectTestCase):
         self.assertEqual(self._total_frames(tree.getroot()), 200 + 9 + 50 + 100)
 
     def test_begin_and_end_bound_a_middle_window(self):
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         tree = pipeline_run(self.project_path, begin=self._tc(160), end=self._tc(290), **self.KEEP_ALL)
         result = self._entries_and_blanks(tree.getroot())
         self.assertEqual(result[0], ("blank", 50))
@@ -428,7 +435,7 @@ class TestRangedSpeechSplit(TmpProjectTestCase):
         self.assertEqual(self._total_frames(tree.getroot()), 160 + 100 + 159)
 
     def test_end_beyond_timeline_behaves_like_no_end(self):
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         with_end = pipeline_run(self.project_path, begin=self._tc(160), end=self._tc(999999), **self.KEEP_ALL)
         no_end = pipeline_run(self.project_path, begin=self._tc(160), **self.KEEP_ALL)
         self.assertEqual(
@@ -436,7 +443,7 @@ class TestRangedSpeechSplit(TmpProjectTestCase):
         )
 
     def test_no_clips_inside_range_is_a_graceful_no_op(self):
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         # [1, 2] falls entirely inside the leading 50-frame blank (before
         # any clip) - no clip overlaps it at all.
         tree = pipeline_run(self.project_path, begin=self._tc(1), end=self._tc(2), **self.KEEP_ALL)
@@ -450,7 +457,7 @@ class TestRangedSpeechSplit(TmpProjectTestCase):
         self.assertEqual(self._total_frames(tree.getroot()), 450 - 2)
 
     def test_speed_only_affects_in_range_clips(self):
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         tree = pipeline_run(
             self.project_path, begin=self._tc(160), speed=2.0, compensate_pitch=True, **self.KEEP_ALL,
         )
@@ -463,13 +470,13 @@ class TestRangedSpeechSplit(TmpProjectTestCase):
         self.assertTrue(all(p.startswith("warpclip") for p in in_range_producers))
 
     def test_invalid_timecode_exits_cleanly(self):
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         with self.assertRaises(SystemExit) as ctx:
             pipeline_run(self.project_path, begin="not-a-timecode", **self.KEEP_ALL)
         self.assertEqual(ctx.exception.code, 1)
 
     def test_end_before_begin_exits_cleanly(self):
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         with self.assertRaises(SystemExit) as ctx:
             pipeline_run(self.project_path, begin=self._tc(200), end=self._tc(100), **self.KEEP_ALL)
         self.assertEqual(ctx.exception.code, 1)
@@ -515,7 +522,7 @@ class TestRangedSpeechSplitEntrySplitting(TmpProjectTestCase):
     def test_range_straddling_a_single_clip_splits_it_at_the_boundaries(self):
         # begin=300, end=600 both land INSIDE the one 900-frame clip
         # (which spans real positions 30-929) - the bug scenario.
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         tree = pipeline_run(self.project_path, begin=self._tc(300), end=self._tc(600), **self.KEEP_ALL)
         result = self._entries_and_blanks(tree.getroot())
         # before: the leading blank, untouched, then the BEFORE portion
@@ -537,7 +544,7 @@ class TestRangedSpeechSplitEntrySplitting(TmpProjectTestCase):
         # begin lands inside the clip; no --end -> everything from
         # begin_frame through the true end (including the trailing
         # blank) is "in range".
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         tree = pipeline_run(self.project_path, begin=self._tc(300), **self.KEEP_ALL)
         result = self._entries_and_blanks(tree.getroot())
         self.assertEqual(result[0], ("blank", 30))
@@ -547,7 +554,7 @@ class TestRangedSpeechSplitEntrySplitting(TmpProjectTestCase):
         self.assertEqual(self._total_frames(tree.getroot()), 30 + 270 + 630)
 
     def test_speed_on_split_clip_only_affects_the_in_range_portion(self):
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         tree = pipeline_run(
             self.project_path, begin=self._tc(300), end=self._tc(600), speed=2.0, compensate_pitch=True,
             **self.KEEP_ALL,
@@ -566,7 +573,7 @@ class TestRangedSpeechSplitCLI(TmpProjectTestCase):
     LAYOUT = TestRangedSpeechSplit.LAYOUT
 
     def test_cli_begin_end_end_to_end(self):
-        build_multi_track_project(self.project_path, self.LAYOUT)
+        build_multi_track_project(self.project_path, self.LAYOUT, resource=TEST_VIDEO, fps=TEST_VIDEO_FPS)
         out_path = os.path.join(
             os.path.dirname(self.project_path),
             os.path.splitext(os.path.basename(self.project_path))[0] + "_speech_only.kdenlive",

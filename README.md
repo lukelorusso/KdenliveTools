@@ -13,13 +13,18 @@ duplicated:
 - **[`kdenlive_concat.py`](#kdenlive_concatpy)** — concatenates every
   clip on every track back-to-back, removing blanks, with the sole
   goal of a never-empty timeline.
+- **[`kdenlive_av_relink.py`](#kdenlive_av_relinkpy)** — re-links video
+  and audio clips that sit at the same spot on the timeline but have
+  lost Kdenlive's "link" between them (see
+  [Shared: video/audio link preservation](#shared-videoaudio-link-preservation)
+  below).
 
-Both tools:
+All three tools:
 
 - read/write plain `.kdenlive` (MLT XML) project files and **never
   overwrite your original file** — they always prompt for a new output
-  path (`<project>_speech_only.kdenlive` / `<project>_concat.kdenlive`
-  by default).
+  path (`<project>_speech_only.kdenlive` / `<project>_concat.kdenlive` /
+  `<project>_relinked.kdenlive` by default).
 - support the same `--begin`/`--end` ranged-editing flags, in the same
   `HH:MM:SS:FF` timecode format Kdenlive's own playhead shows (see
   [Shared: --begin / --end](#shared---begin----end-ranged-editing)
@@ -31,8 +36,8 @@ Both tools:
 
 - `ffmpeg` / `ffprobe` in `PATH` — required by
   `kdenlive_speech_split.py` (audio extraction, `--contiguous` baking);
-  **not** required by `kdenlive_concat.py` (pure XML surgery, no media
-  decoding at all).
+  **not** required by `kdenlive_concat.py` or `kdenlive_av_relink.py`
+  (both are pure XML surgery, no media decoding at all).
 - Python 3.9+
 - Python packages (only needed for `kdenlive_speech_split.py`):
   `numpy`, `onnxruntime`, `silero-vad` (pinned to `6.2.1`, the exact
@@ -71,9 +76,10 @@ ruler shows (e.g. `00:19:58:08`):
 ```bash
 python3 kdenlive_speech_split.py project.kdenlive --begin 00:19:58:08
 python3 kdenlive_concat.py       project.kdenlive --begin 00:19:58:08 --end 00:24:10:00
+python3 kdenlive_av_relink.py    project.kdenlive --begin 00:19:58:08 --end 00:24:10:00
 ```
 
-The idea is the same for both tools: restrict the edit to just the
+The idea is the same for all three tools: restrict the edit to just the
 clips overlapping `[--begin, --end]` (both inclusive), leaving
 everything outside that window untouched:
 
@@ -89,12 +95,14 @@ everything outside that window untouched:
   but shifts earlier in the timeline by exactly the total amount of
   blank/silence space removed from within the range (a scoped "ripple
   delete") — so nothing after the range ever gets a random gap
-  inserted where the range used to be.
-- If no clip at all overlaps the given range, both tools treat it as a
-  no-op rather than an error (still applying any blank-space trimming
-  that touches the range's edges).
+  inserted where the range used to be. (`kdenlive_av_relink.py` never
+  removes anything, so this doesn't apply to it — see its own section.)
+- If no clip at all overlaps the given range, all three tools treat it
+  as a no-op rather than an error (still applying any blank-space
+  trimming that touches the range's edges, for the two tools where
+  that applies).
 
-**What counts as "the edit" differs per tool**, since the two tools do
+**What counts as "the edit" differs per tool**, since they do
 fundamentally different things to begin with:
 
 - For `kdenlive_concat.py`, the only "edit" is removing blank gaps —
@@ -111,13 +119,48 @@ fundamentally different things to begin with:
   portion(s) are kept byte-for-byte identical (same producer, just a
   shorter `in`/`out` window), and only the inside portion is fed
   through VAD.
+- For `kdenlive_av_relink.py`, "the edit" is only adding a missing
+  video/audio link — it never removes gaps, moves, or re-encodes
+  anything, so ranged mode just limits which clip pairs it's allowed
+  to link (see its own section below).
 
 Internally this is implemented once, in `timeline.py`/
-`kdenlive_project.py`, and reused by both tools' pipelines (see
+`kdenlive_project.py`, and reused by all three tools' pipelines (see
 [Project structure](#project-structure)) — see `timecode.py`'s
 `parse_range()`/`describe_range()` for the shared parsing/validation,
 and `kdenlive_project.py`'s `apply_duration_patch()` for the shared
 "patch the project's overall duration" tail end.
+
+## Shared: video/audio link preservation
+
+Kdenlive lets you "link" a clip's video and audio pieces together (the
+little chain icon shown between them on the timeline), so that moving
+or trimming one also moves or trims the other. Internally, Kdenlive
+stores that link as a plain "track + position" reference — not
+anything tied to the clip itself — so any tool that moves clips around
+(removing blank gaps, cutting for speech) can silently break the link
+for every clip that ends up at a different position. Without a fix, a
+clip could reopen in Kdenlive with its video/audio link gone, with no
+warning at all.
+
+`kdenlive_speech_split.py` and `kdenlive_concat.py` both guard against
+this automatically: after every run, they
+
+1. drop any pre-existing link that no longer points at a real clip
+   (its position moved, or that clip no longer exists), then
+2. re-link any video/audio clip pair that ends up starting at the same
+   timeline position, as long as neither clip is already part of some
+   other group and the match is unambiguous (exactly one video clip and
+   one audio clip share that position — a position with more than one
+   candidate on either side is left alone rather than guessed at).
+
+See `kdenlivetools/groups.py` for the implementation.
+
+If a project already has unlinked video/audio clips — for example from
+manual editing in Kdenlive, or from a project edited by an older
+version of these tools, before this fix existed — running
+`kdenlive_av_relink.py` (below) will find and re-link them, without
+touching anything else in the project.
 
 ## kdenlive_speech_split.py
 
@@ -309,11 +352,50 @@ trimmed, split, or reordered), ranged mode here is simpler than in
   this when the goal really is "no empty timeline at all" (or scope it
   down with `--begin`/`--end`).
 
+## kdenlive_av_relink.py
+
+Standalone tool that scans a project for video and audio clips that sit
+at the exact same position on the timeline but aren't linked together
+— see [Shared: video/audio link preservation](#shared-videoaudio-link-preservation)
+above for what that link is and how a project can end up with it
+missing — and re-establishes that link where it finds a clear match.
+It is **purely additive**: it never moves, cuts, re-encodes, or removes
+any clip, and it never touches or overrides a clip that's already part
+of some group (even a manual/non-standard one).
+
+### Usage
+
+```bash
+python3 kdenlive_av_relink.py /path/to/project.kdenlive
+
+# Only look for unlinked pairs starting within a timeline window (see
+# the shared --begin/--end section above) - useful on a large project
+# where you only noticed broken links in one area.
+python3 kdenlive_av_relink.py project.kdenlive --begin 00:19:58:08
+python3 kdenlive_av_relink.py project.kdenlive --begin 00:19:58:08 --end 00:24:10:00
+python3 kdenlive_av_relink.py project.kdenlive --end 00:24:10:00
+```
+
+It prints how many pairs it linked (or that none were found), then
+prompts for where to save the new project (defaults to
+`<project>_relinked.kdenlive` next to the original — the input file is
+never overwritten automatically).
+
+### Limitations
+
+- Only links a video clip and an audio clip that both start at the
+  *exact* same frame position. If more than one candidate clip shares
+  that position on either side, the match is ambiguous and that
+  position is skipped entirely, rather than guessed at.
+- Doesn't attempt to detect or fix any other kind of project issue
+  (missing media, mismatched durations, etc.) — it only adds links.
+
 ## Project structure
 
-`kdenlive_speech_split.py` and `kdenlive_concat.py` at the repo root are
-thin entry points; the actual implementation lives in the shared
-`kdenlivetools/` package, split into small, single-purpose modules:
+`kdenlive_speech_split.py`, `kdenlive_concat.py`, and
+`kdenlive_av_relink.py` at the repo root are thin entry points; the
+actual implementation lives in the shared `kdenlivetools/` package,
+split into small, single-purpose modules:
 
 | Module                 | Responsibility                                   |
 |-------------------------|---------------------------------------------------|
@@ -321,6 +403,7 @@ thin entry points; the actual implementation lives in the shared
 | `timecode.py`           | Frame <-> timecode conversions: MLT's internal `HH:MM:SS.mmm` format, user-facing SMPTE `HH:MM:SS:FF` (`--begin`/`--end`), and the shared `parse_range()`/`describe_range()` helpers |
 | `kdenlive_project.py`   | Shared MLT XML helpers (fps, duration measuring/patching) |
 | `timeline.py`           | Flattens tracks, maps VAD segments to real cuts, and the shared `--begin`/`--end` splitting/write-back (`split_playlist_by_range()`, `write_track_entries_ranged()`) |
+| `groups.py`             | Keeps Kdenlive's video/audio clip "link" data in sync after an edit (see [Shared: video/audio link preservation](#shared-videoaudio-link-preservation)) |
 | `speed.py`              | Native Kdenlive "Change Speed" (MLT timewarp) — speech-split only |
 | `render.py`             | `--contiguous` baking via `ffmpeg` (re-encode) — speech-split only |
 | `audio.py`              | ffmpeg audio extraction + wav loading — speech-split only |
@@ -329,6 +412,8 @@ thin entry points; the actual implementation lives in the shared
 | `cli.py`                | `kdenlive_speech_split.py` argument parsing/entry point |
 | `concat.py`             | Wires `timeline.py`/`kdenlive_project.py` into `kdenlive_concat.py`'s workflow (no VAD/ffmpeg needed) |
 | `concat_cli.py`         | `kdenlive_concat.py` argument parsing/entry point |
+| `relink.py`             | Wires `groups.py` into `kdenlive_av_relink.py`'s workflow (no VAD/ffmpeg needed) |
+| `relink_cli.py`         | `kdenlive_av_relink.py` argument parsing/entry point |
 
 `timeline.py` and `kdenlive_project.py` are shared by both tools; only
 `pipeline.py`/`concat.py` depend on more than one of the other modules,
@@ -337,11 +422,11 @@ tested, or reused on its own — including by future scripts.
 
 ## Running the tests
 
-Unit tests for both tools live in `test/`, alongside a real short
+Unit tests for all three tools live in `test/`, alongside a real short
 sample clip (`test/testvideo_540p60.mp4`) and shared fixture-building
 helpers (`test/helpers.py`) that synthesize throwaway `.kdenlive`
-projects wrapping it. They use only the standard library's `unittest`
-(no extra test dependency).
+projects. They use only the standard library's `unittest` (no extra
+test dependency).
 
 ```sh
 python3 -m unittest discover -s test -v
@@ -357,17 +442,37 @@ python3 -m unittest discover -s test -v
   ranges, invalid input), and a few full subprocess invocations of the
   script itself. Needs the same runtime dependencies as the script
   (ffmpeg/ffprobe, numpy, onnxruntime, silero-vad — see Requirements
-  above).
+  above) **and** the real test video — it's the only file that needs
+  either.
 - `test_kdenlive_concat.py` builds synthetic multi-track/multi-clip
   projects (clips + blanks, several V/A track pairs, timewarp-sped
   clips) and checks blank removal, per-track clip ordering, video/audio
   mirroring, `--begin`/`--end` ranged mode, and the error paths
-  (mismatched tracks, no media, missing project file). No VAD/ffmpeg
-  needed, so it's fast.
+  (mismatched tracks, no media, missing project file). Pure XML surgery
+  (no VAD/ffmpeg, no real video needed), so it's fast.
+- `test_kdenlive_groups.py` covers the video/audio link preservation fix
+  (`groups.py`): dangling-link pruning, re-linking co-located clips,
+  ambiguous-position safety, and full end-to-end runs of both
+  `kdenlive_concat.py` and `kdenlive_speech_split.py`. Only its one
+  `kdenlive_speech_split.py` end-to-end test needs the real video/VAD
+  dependencies (skipped on its own if unavailable) — the rest are pure
+  XML surgery.
+- `test_kdenlive_av_relink.py` covers `kdenlive_av_relink.py`: linking
+  unlinked co-located pairs, leaving already-grouped/ambiguous/
+  deliberately-mismatched clips alone, `--begin`/`--end` scoping, error
+  paths, and full CLI subprocess invocations. Pure XML surgery, no real
+  video needed.
+
+Only `test_kdenlive_speech_split.py` and one test in
+`test_kdenlive_groups.py` need `test/testvideo_540p60.mp4` (real VAD
+decoding can't be faked without mocking away the exact logic under
+test); every other test uses a synthetic placeholder resource/fps
+instead and runs fine even without that file present.
 
 Any files either suite generates (baked clips, `*_speech_only.kdenlive`/
-`*_concat.kdenlive` outputs) are created in temporary directories or
-removed after each test, so nothing is left behind in `test/`.
+`*_concat.kdenlive`/`*_relinked.kdenlive` outputs) are created in
+temporary directories or removed after each test, so nothing is left
+behind in `test/`.
 
 ## Managing this repo in VS Code
 

@@ -33,6 +33,7 @@ import numpy as np
 
 from .audio import extract_mono_audio, read_wave_mono16
 from .dependencies import check_dependencies
+from .groups import finalize_av_links
 from .kdenlive_project import apply_duration_patch, get_project_fps, measure_playlist_frames, register_new_bin_clip
 from .render import concat_segments, extract_segment, probe_frame_count
 from .speed import apply_speed_to_refs
@@ -248,6 +249,7 @@ def run(project_path, threshold=0.5, min_speech_ms=400, min_silence_ms=700, pad_
             print("No clips found within the given --begin/--end range - nothing to do.")
             write_track_entries_ranged(flat.video_playlists, video_before_map, video_after_map, [], fps)
             write_track_entries_ranged(flat.audio_playlists, audio_before_map, audio_after_map, [], fps)
+            finalize_av_links(root, fps)
             apply_duration_patch(root, flat.video_playlists[0], tc_to_frames, frames_to_tc, old_total_frames)
             return tree
 
@@ -365,6 +367,13 @@ def run(project_path, threshold=0.5, min_speech_ms=400, min_silence_ms=700, pad_
         root.insert(insert_at, chain)
         insert_at += 1
         register_new_bin_clip(root, chain)
+
+    # VAD cutting/blank removal shifts (and splits) clips, which
+    # invalidates any existing Kdenlive AV-link ("groups") data - it's
+    # keyed by bare track:position, not by clip identity (see
+    # groups.py) - so drop stale references and re-link whatever ended
+    # up co-located again.
+    finalize_av_links(root, fps)
 
     # Re-measure the primary track directly from the (now rebuilt) XML:
     # correct for both modes, since in ranged mode the new total also

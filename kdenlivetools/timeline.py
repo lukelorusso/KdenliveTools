@@ -147,6 +147,14 @@ def _collect_side_playlists(root, hide_value):
     return result
 
 
+def video_and_audio_side_playlists(root):
+    """Public wrapper around `_collect_side_playlists()` for callers
+    outside this module (see groups.py's AV-link relinking, which needs
+    to identify the video-side/audio-side tracks without going through
+    the full `flatten_tracks()` validation)."""
+    return _collect_side_playlists(root, "audio"), _collect_side_playlists(root, "video")
+
+
 def refs_from_entries(root, entry_playlist_pairs, fps):
     """Build ClipRefs from an explicit ordered list of (entry, playlist)
     pairs. Shared by flatten_tracks() (every <entry> of each whole-track

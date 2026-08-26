@@ -1,12 +1,14 @@
 """
 Unit tests for kdenlive_concat.py, exercising the real concat pipeline
 against synthetic multi-track/multi-clip .kdenlive projects (built with
-test/helpers.py's build_multi_track_project()) wrapping the real test
-video (testvideo_540p60.mp4, alongside this file).
+test/helpers.py's build_multi_track_project()), using a synthetic
+placeholder resource/fps - concat.py is pure XML surgery, it never
+opens/decodes a clip's resource file, so these tests don't need (and
+don't reference) the real test video at all.
 
-No VAD/ffmpeg is involved here (concat.py is pure XML surgery), so
-these tests are fast and don't need the full dependency stack that
-kdenlive_speech_split.py's tests require.
+No VAD/ffmpeg is involved here, so these tests are fast and don't need
+the full dependency stack that kdenlive_speech_split.py's tests
+require.
 
 Run with:
     python3 -m unittest discover -s test -v
@@ -22,7 +24,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 from helpers import (
-    CONCAT_ENTRY_SCRIPT, TEST_VIDEO, TEST_VIDEO_FPS,
+    CONCAT_ENTRY_SCRIPT, SYNTHETIC_FPS, SYNTHETIC_RESOURCE,
     build_multi_track_project, build_single_clip_project,
 )
 
@@ -31,11 +33,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from kdenlivetools.concat import run as concat_run  # noqa: E402
 from kdenlivetools.speed import build_timewarp_producer  # noqa: E402
 from kdenlivetools.timecode import frames_to_smpte_timecode, make_time_converters  # noqa: E402
-
-
-def setUpModule():
-    if not os.path.isfile(TEST_VIDEO):
-        raise unittest.SkipTest(f"test video not found: {TEST_VIDEO}")
 
 
 class TmpProjectTestCase(unittest.TestCase):
@@ -57,7 +54,7 @@ class TmpProjectTestCase(unittest.TestCase):
         return [(child.tag, dict(child.attrib)) for child in playlist]
 
     @staticmethod
-    def _frames(tc, fps=TEST_VIDEO_FPS):
+    def _frames(tc, fps=SYNTHETIC_FPS):
         tc_to_frames, _ = make_time_converters(fps)
         return tc_to_frames(tc)
 
@@ -176,12 +173,12 @@ class TestMultiTrackConcat(TmpProjectTestCase):
 
 class TestTimewarpSpeedIsPreserved(TmpProjectTestCase):
     def _build_timewarp_project(self, speed):
-        _, frames_to_tc = make_time_converters(TEST_VIDEO_FPS)
+        _, frames_to_tc = make_time_converters(SYNTHETIC_FPS)
         root = ET.Element("mlt")
         ET.SubElement(root, "profile", {
-            "frame_rate_num": str(int(round(TEST_VIDEO_FPS * 1000))), "frame_rate_den": "1000",
+            "frame_rate_num": str(int(round(SYNTHETIC_FPS * 1000))), "frame_rate_den": "1000",
         })
-        producer = build_timewarp_producer("prod0", TEST_VIDEO, speed, True, out_frames=299, fps=TEST_VIDEO_FPS)
+        producer = build_timewarp_producer("prod0", SYNTHETIC_RESOURCE, speed, True, out_frames=299, fps=SYNTHETIC_FPS)
         root.append(producer)
         main_bin = ET.SubElement(root, "playlist", {"id": "main_bin"})
         ET.SubElement(main_bin, "entry", {"in": "0", "out": "-1", "producer": "prod0"})
@@ -236,13 +233,13 @@ class TestErrorPaths(TmpProjectTestCase):
     def test_mismatched_video_audio_clip_counts_exits_cleanly(self):
         # Build a project by hand where the video side has 2 clips but
         # the audio side only has 1 - flatten_tracks() must reject this.
-        _, frames_to_tc = make_time_converters(TEST_VIDEO_FPS)
+        _, frames_to_tc = make_time_converters(SYNTHETIC_FPS)
         root = ET.Element("mlt")
         ET.SubElement(root, "profile", {
-            "frame_rate_num": str(int(round(TEST_VIDEO_FPS * 1000))), "frame_rate_den": "1000",
+            "frame_rate_num": str(int(round(SYNTHETIC_FPS * 1000))), "frame_rate_den": "1000",
         })
         prod = ET.SubElement(root, "chain", {"id": "prod0"})
-        for name, value in (("resource", TEST_VIDEO), ("mlt_service", "avformat-novalidate")):
+        for name, value in (("resource", SYNTHETIC_RESOURCE), ("mlt_service", "avformat-novalidate")):
             prop = ET.SubElement(prod, "property", {"name": name})
             prop.text = value
         main_bin = ET.SubElement(root, "playlist", {"id": "main_bin"})
@@ -284,7 +281,7 @@ class TestRangedConcat(TmpProjectTestCase):
     ]]
 
     def _tc(self, frame):
-        return frames_to_smpte_timecode(frame, TEST_VIDEO_FPS)
+        return frames_to_smpte_timecode(frame, SYNTHETIC_FPS)
 
     def _entries_and_blanks(self, root, playlist_id="video0"):
         playlist = root.find(f".//playlist[@id='{playlist_id}']")
@@ -391,7 +388,7 @@ class TestRangedConcat(TmpProjectTestCase):
 
     @staticmethod
     def _frames(tc):
-        tc_to_frames, _ = make_time_converters(TEST_VIDEO_FPS)
+        tc_to_frames, _ = make_time_converters(SYNTHETIC_FPS)
         return tc_to_frames(tc)
 
 
@@ -428,8 +425,8 @@ class TestFullCLIEndToEnd(TmpProjectTestCase):
     def test_cli_ranged_end_to_end(self):
         build_multi_track_project(self.project_path, TestRangedConcat.LAYOUT)
         out_path = self._default_output_path()
-        begin_tc = frames_to_smpte_timecode(160, TEST_VIDEO_FPS)
-        end_tc = frames_to_smpte_timecode(290, TEST_VIDEO_FPS)
+        begin_tc = frames_to_smpte_timecode(160, SYNTHETIC_FPS)
+        end_tc = frames_to_smpte_timecode(290, SYNTHETIC_FPS)
         try:
             result = subprocess.run(
                 [sys.executable, CONCAT_ENTRY_SCRIPT, self.project_path, "--begin", begin_tc, "--end", end_tc],

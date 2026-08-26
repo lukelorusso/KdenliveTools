@@ -23,6 +23,7 @@ import os
 import sys
 import xml.etree.ElementTree as ET
 
+from .groups import finalize_av_links
 from .kdenlive_project import apply_duration_patch, get_project_fps, measure_playlist_frames
 from .timecode import describe_range, make_time_converters, parse_range
 from .timeline import FinalEntry, collect_track_playlists, flatten_tracks, write_track_entries
@@ -88,6 +89,12 @@ def _run_full(root, fps):
     write_track_entries(flat.video_playlists, video_final, fps)
     write_track_entries(flat.audio_playlists, audio_final, fps)
 
+    # Rewriting clips onto a new, compacted timeline invalidates any
+    # existing Kdenlive AV-link ("groups") data (it's keyed by bare
+    # track:position, not by clip identity - see groups.py) - drop the
+    # stale references and re-link whatever clips ended up co-located.
+    finalize_av_links(root, fps)
+
     apply_duration_patch(root, flat.video_playlists[0], tc_to_frames, frames_to_tc, old_total_frames)
 
 
@@ -147,6 +154,12 @@ def _run_ranged(root, fps, begin, end):
         total_removed += _remove_blanks_in_range(playlist, begin_frame, end_frame, tc_to_frames, frames_to_tc)
 
     print(f"Removed {total_removed} frame(s) of blank space total across {len(playlists)} track(s).")
+
+    # See _run_full()'s call - ranged mode ripples clip positions earlier
+    # by however much blank space was removed, which is exactly the kind
+    # of position shift that silently breaks Kdenlive's groups' bare
+    # track:position clip references.
+    finalize_av_links(root, fps)
 
     # Re-measured directly from the (now rewritten) primary playlist,
     # rather than arithmetic on the amount removed from it - identical
