@@ -63,9 +63,32 @@ class FlattenedTimeline:
     audio_playlists: list   # every audio-side playlist (track), for clearing/write-back
 
 
-def _producer_media_info(root, producer_id):
-    """Return (resource, speed) for a <chain>/<producer> id, or None if it's
-    not a real media reference (e.g. a color/blank producer).
+def _build_producer_index(root):
+    """Map every <chain>/<producer> id to its element, scanning the tree
+    ONCE - built by refs_from_entries() and reused for every clip it
+    resolves, instead of each _producer_media_info() call re-scanning the
+    whole tree for a single id (which made building refs O(clips *
+    producers) on projects with many clips/tracks).
+
+    <chain> is iterated before <producer>, and an id already present is
+    never overwritten, to preserve the original lookup's tie-break rule
+    (a <chain> match always wins over a same-id <producer>, regardless of
+    document order) in the unlikely case both tags reuse the same id.
+    """
+    index = {}
+    for tag in ("chain", "producer"):
+        for el in root.iter(tag):
+            el_id = el.get("id")
+            if el_id is not None and el_id not in index:
+                index[el_id] = el
+    return index
+
+
+def _producer_media_info(el):
+    """Return (resource, speed) for a resolved <chain>/<producer> element
+    (see `_build_producer_index()`), or None if it's not a real media
+    reference (e.g. a color/blank producer, or an id with no matching
+    element at all).
 
     Recognizes plain "avformat" clips (speed always 1.0) as well as
     "timewarp"-wrapped ones (Kdenlive's native "Change Speed", also
@@ -78,40 +101,37 @@ def _producer_media_info(root, producer_id):
     the source file (audio extraction, --contiguous baking) must multiply
     by this factor first.
     """
-    for tag in ("chain", "producer"):
-        for el in root.iter(tag):
-            if el.get("id") != producer_id:
-                continue
-            props = {p.get("name"): p.text for p in el.findall("property") if p.get("name")}
-            resource = props.get("resource")
-            service = props.get("mlt_service")
-            if not resource or resource == "black":
-                return None
+    if el is not None:
+        props = {p.get("name"): p.text for p in el.findall("property") if p.get("name")}
+        resource = props.get("resource")
+        service = props.get("mlt_service")
+        if not resource or resource == "black":
+            return None
 
-            speed = 1.0
-            if service == "timewarp":
-                prefix_match = _TIMEWARP_RESOURCE_RE.match(resource)
-                warp_resource = props.get("warp_resource")
-                warp_speed = props.get("warp_speed")
-                if warp_resource:
-                    resource = warp_resource
-                elif prefix_match:
-                    resource = prefix_match.group(2)
-                else:
-                    return None  # unrecognized timewarp resource format
-                if warp_speed is not None:
-                    try:
-                        speed = float(warp_speed)
-                    except ValueError:
-                        speed = 1.0
-                elif prefix_match:
-                    speed = float(prefix_match.group(1))
-            elif service and "avformat" not in service:
-                return None
+        speed = 1.0
+        if service == "timewarp":
+            prefix_match = _TIMEWARP_RESOURCE_RE.match(resource)
+            warp_resource = props.get("warp_resource")
+            warp_speed = props.get("warp_speed")
+            if warp_resource:
+                resource = warp_resource
+            elif prefix_match:
+                resource = prefix_match.group(2)
+            else:
+                return None  # unrecognized timewarp resource format
+            if warp_speed is not None:
+                try:
+                    speed = float(warp_speed)
+                except ValueError:
+                    speed = 1.0
+            elif prefix_match:
+                speed = float(prefix_match.group(1))
+        elif service and "avformat" not in service:
+            return None
 
-            if not os.path.isabs(resource) or not resource.lower().endswith(VIDEO_EXTENSIONS):
-                return None
-            return resource, speed
+        if not os.path.isabs(resource) or not resource.lower().endswith(VIDEO_EXTENSIONS):
+            return None
+        return resource, speed
     return None
 
 
@@ -162,9 +182,10 @@ def refs_from_entries(root, entry_playlist_pairs, fps):
     in-range subset/pieces produced by split_playlist_by_range()) - so
     both go through the exact same producer/speed lookup logic."""
     tc_to_frames, _ = make_time_converters(fps)
+    producer_index = _build_producer_index(root)  # built once, reused for every entry below
     refs = []
     for entry, playlist in entry_playlist_pairs:
-        info = _producer_media_info(root, entry.get("producer"))
+        info = _producer_media_info(producer_index.get(entry.get("producer")))
         if info is None:
             continue  # skip non-media / unsupported entries
         resource, speed = info
